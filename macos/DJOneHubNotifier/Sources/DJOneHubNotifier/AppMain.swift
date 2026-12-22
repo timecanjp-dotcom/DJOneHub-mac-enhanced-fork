@@ -35,6 +35,9 @@ enum SelfTest {
             timestamp: Date()
         )
         precondition(NotificationText.smsPreview(longMessage, limit: 8) == "第一行 第二行以…")
+        precondition(SMSRecipientNumber.normalized(" +1 (202) 555-0141 ") == "+12025550141")
+        precondition(SMSRecipientNumber.normalized("123") == nil)
+        precondition(SMSRecipientNumber.normalized("test@example.invalid") == nil)
         print("DJOneHubNotifier self-test passed")
     }
 }
@@ -50,6 +53,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let contactStore: ContactStore
     private let ringtoneStore: RingtoneStore
     private let appSettings: AppSettings
+    private let smsForwarding = SMSForwarding()
     private var mainWindow: NSWindow?
     private let healthCheck: Bool
     private let reviewSafe: Bool
@@ -204,7 +208,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             callCenter.start()
             if !reviewSafe {
-                Task { await contactStore.requestAccess() }
+                Task { await contactStore.loadIfAuthorized() }
             }
         }
         if demoCall {
@@ -357,6 +361,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         do {
             let messages = try await api.messages()
+            if !reviewSafe { smsForwarding.receive(messages, using: api) }
             if !initializedMessages {
                 initializedMessages = true
                 seenMessageIDs = Set(messages.map(\.identity))
@@ -778,6 +783,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 .environmentObject(contactStore)
                 .environmentObject(ringtoneStore)
                 .environmentObject(appSettings)
+                .environmentObject(smsForwarding)
             let hosting = NSHostingController(rootView: rootView)
             let window = NSWindow(contentViewController: hosting)
             window.title = "DJOneHub"

@@ -26,6 +26,8 @@
 	<string>13.0</string>
 	<key>NSContactsUsageDescription</key>
 	<string>用于在拨号、最近通话和短信中显示联系人姓名，并支持从通讯录直接拨号。</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>选择 iMessage 通道时，DJOneHub 通过「信息」向你指定的邮箱发送测试消息和模块新短信。</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>

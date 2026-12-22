@@ -106,6 +106,11 @@ final class ContactStore: ObservableObject {
         }
     }
 
+    func loadIfAuthorized() async {
+        isAuthorized = CNContactStore.authorizationStatus(for: .contacts) == .authorized
+        if isAuthorized { await load() }
+    }
+
     func load() async {
         do {
             contacts = try fetcher.fetchAll()

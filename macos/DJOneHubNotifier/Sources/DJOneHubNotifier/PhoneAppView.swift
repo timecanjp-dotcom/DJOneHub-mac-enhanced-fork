@@ -1867,9 +1867,26 @@ private struct GeneralRow<Content: View>: View {
 // MARK: - 设置（铃声）
 
 private struct SettingsView: View {
+    @EnvironmentObject private var calls: CallCenter
     @EnvironmentObject private var ringtones: RingtoneStore
     @EnvironmentObject private var settings: AppSettings
+    @State private var showAPNSettings = false
+    @State private var showSMSForwarding = false
     @State private var showQuitConfirm = false
+
+    private func settingsLink(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack {
+                Label(title, systemImage: icon)
+                Spacer()
+                Image(systemName: "chevron.right").foregroundStyle(.secondary)
+            }
+            .padding(14)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .modifier(PhoneCard())
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1923,6 +1940,20 @@ private struct SettingsView: View {
                     .modifier(PhoneCard())
 
                     MoreView()
+
+                    settingsLink("APN 设置", icon: "antenna.radiowaves.left.and.right") {
+                        showAPNSettings = true
+                    }
+                    .sheet(isPresented: $showAPNSettings) {
+                        APNSettingsSheet(api: calls.apiClient)
+                    }
+
+                    settingsLink("短信自动转发", icon: "arrowshape.turn.up.right") {
+                        showSMSForwarding = true
+                    }
+                    .sheet(isPresented: $showSMSForwarding) {
+                        SMSForwardingSheet(api: calls.apiClient)
+                    }
 
                     MoreSectionTitle(L10n.t("服务控制"))
                     VStack(spacing: 0) {

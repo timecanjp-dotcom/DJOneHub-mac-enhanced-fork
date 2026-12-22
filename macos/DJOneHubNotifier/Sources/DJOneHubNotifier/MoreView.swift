@@ -26,7 +26,6 @@ struct MoreView: View {
     @State private var atCommand = "AT+CSQ"
     @State private var atResponse = ""
     @State private var atBusy = false
-    @State private var showAPNSettings = false
     @State private var message = ""
     @State private var busy = false
     @State private var showMobileProfileConfirm = false
@@ -409,22 +408,6 @@ struct MoreView: View {
                         }
                     }
                 }
-            }
-
-            Button {
-                showAPNSettings = true
-            } label: {
-                HStack {
-                    Label("APN 设置", systemImage: "antenna.radiowaves.left.and.right")
-                    Spacer()
-                    Image(systemName: "chevron.right").foregroundStyle(.secondary)
-                }
-                .padding(14)
-            }
-            .buttonStyle(.plain)
-            .modifier(PhoneCard())
-            .sheet(isPresented: $showAPNSettings) {
-                APNSettingsSheet(api: calls.apiClient)
             }
 
             MoreSectionTitle(L10n.t("AT 调试"))

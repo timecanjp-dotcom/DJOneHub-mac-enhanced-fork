@@ -321,12 +321,12 @@ extension DJOneHubAPI {
         )
     }
 
-    func sendSMS(to phone: String, message: String) async throws -> SMSSendResult {
+    func sendSMS(to phone: String, message: String, timeout: TimeInterval = 8) async throws -> SMSSendResult {
         var request = URLRequest(url: baseURL.appending(path: "api/sms/send"))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(["phone": phone, "message": message])
-        request.timeoutInterval = 8
+        request.timeoutInterval = timeout
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw APIError.invalidResponse
