@@ -586,6 +586,14 @@ extension DJOneHubAPI {
         try await postDecoded(path: "api/at", body: ["command": command])
     }
 
+    func apnSettings() async throws -> APNSettings {
+        try await get(path: "api/network/apn")
+    }
+
+    func saveAPNSettings(_ settings: APNSettings) async throws -> APNSettings {
+        try await postDecoded(path: "api/network/apn", body: settings)
+    }
+
     func refreshSMS() async throws {
         try await post(path: "api/sms/refresh", body: EmptyBody())
     }

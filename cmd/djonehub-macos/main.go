@@ -153,6 +153,7 @@ type app struct {
 	networkPolicyPath   string
 
 	networkRepairMu        sync.Mutex
+	apnMu                  sync.Mutex
 	usbProfileMu           sync.Mutex
 	usbProfileIntentLoaded bool
 	usbProfileMobileArmed  bool
@@ -323,7 +324,7 @@ func main() {
 				usbDevice:        usbDevice,
 				usbAT:            usbATDevice,
 				smsPollInterval:  8 * time.Second,
-				smsAutoCleanupME: true,
+				smsAutoCleanupME: false,
 				smsReassembler:   smscodec.NewReassembler(),
 				callPollInterval: 3 * time.Second,
 				audio:            newAudioRouter(),
@@ -384,7 +385,7 @@ func main() {
 
 	instance := &app{
 		modem: manager, port: port,
-		smsPollInterval: 8 * time.Second, smsAutoCleanupME: true,
+		smsPollInterval: 8 * time.Second, smsAutoCleanupME: false,
 		callPollInterval: 3 * time.Second,
 		audio:            newAudioRouter(),
 		webConsole:       webConsole,
@@ -866,23 +867,19 @@ func (a *app) ensureUSBAT() error {
 	return nil
 }
 
-// autoEnableMacAudioProfile restores UAC only after this installation explicitly
-// saved iPhone/iPad mode. A newly installed App must never infer intent from a
-// non-UAC USB tuple: that tuple may be an untouched factory module or a module
-// configured by another tool.
+// Restore only profiles explicitly saved by DJOneHub, including modules
+// moved from a different Mac. A factory module can also report UAC off.
 func (a *app) autoEnableMacAudioProfile() (bool, error) {
 	if a.demo || a.usbAT == nil {
 		return false, nil
 	}
-	a.usbProfileMu.Lock()
-	err := a.loadUSBProfileIntentLocked()
-	armed := a.usbProfileMobileArmed
-	a.usbProfileMu.Unlock()
-	if err != nil {
-		return false, err
-	}
-	if !armed {
+	// An explicit mode change may be opening the AT bridge itself.
+	if !a.usbProfileMu.TryLock() {
 		return false, nil
+	}
+	defer a.usbProfileMu.Unlock()
+	if err := a.loadUSBProfileIntentLocked(); err != nil {
+		return false, err
 	}
 	response, err := a.usbAT.Command(`AT+QCFG="usbcfg"`, 8*time.Second)
 	if err != nil {
@@ -892,25 +889,36 @@ func (a *app) autoEnableMacAudioProfile() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if config.uacEnabled() {
-		return false, nil
+	restore, err := shouldRestoreMacAudio(config, a.usbProfileMobileArmed, moduleMobileUSBProfileSaved)
+	if err != nil || !restore {
+		return false, err
 	}
 	if _, err := a.usbAT.Command(config.withUAC(true), 8*time.Second); err != nil {
 		return false, err
 	}
-	a.usbProfileMu.Lock()
-	a.usbProfileMobileArmed = false
-	if err := a.persistUSBProfileIntentLocked(); err != nil {
-		a.usbProfileMu.Unlock()
-		return false, err
+	if err := disableModuleNetworkWake(); err != nil {
+		log.Printf("disable module network wake after automatic restore: %v", err)
 	}
-	a.usbProfileMu.Unlock()
 	if _, err := a.usbAT.Command("AT+CFUN=1,1", 3*time.Second); err != nil {
 		return false, err
+	}
+	a.usbProfileMobileArmed = false
+	if err := a.persistUSBProfileIntentLocked(); err != nil {
+		log.Printf("clear mobile USB profile intent: %v", err)
 	}
 	log.Printf("module arrived in iPhone/iPad mode; restoring Mac USB Audio and re-enumerating")
 	a.markUSBATDetached("switching to Mac complete USB profile")
 	return true, nil
+}
+
+func shouldRestoreMacAudio(config usbConfig, locallyArmed bool, moduleArmed func() (bool, error)) (bool, error) {
+	if config.uacEnabled() {
+		return false, nil
+	}
+	if locallyArmed {
+		return true, nil
+	}
+	return moduleArmed()
 }
 
 const usbATOpenTimeout = 12 * time.Second
@@ -1112,6 +1120,8 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("POST /api/gps/refresh", a.refreshGPS)
 	mux.HandleFunc("POST /api/at", a.executeAT)
 	mux.HandleFunc("GET /api/network", a.networkDiagnostic)
+	mux.HandleFunc("GET /api/network/apn", a.getAPN)
+	mux.HandleFunc("POST /api/network/apn", a.setAPN)
 	mux.HandleFunc("GET /api/network/traffic", a.networkTraffic)
 	mux.HandleFunc("GET /api/network/cellular-policy", a.getCellularPolicy)
 	mux.HandleFunc("POST /api/network/cellular-policy", a.setCellularPolicy)
@@ -2133,6 +2143,21 @@ func renewMacNetworkServiceDHCP(name string) error {
 	return nil
 }
 
+var errCellularPolicyDisabled = errors.New("4G 数据网络已停用")
+
+// Hold the policy lock only during a NetworkSetup mutation, never while waiting for DHCP.
+func (a *app) whileCellularAllowed(action func() error) error {
+	a.networkPolicyMu.Lock()
+	defer a.networkPolicyMu.Unlock()
+	if err := a.loadNetworkPolicyLocked(); err != nil {
+		return err
+	}
+	if a.force4GOff {
+		return errCellularPolicyDisabled
+	}
+	return action()
+}
+
 // ensureCellularDHCP renews DHCP on the DJI cellular network service when its
 // USB network interface has no usable IPv4 address. It runs after the USB AT
 // bridge reopens so a re-enumerated module regains its 4G fallback route
@@ -2143,6 +2168,18 @@ func (a *app) ensureCellularDHCP() {
 	}
 	a.networkRepairMu.Lock()
 	defer a.networkRepairMu.Unlock()
+
+	a.networkPolicyMu.Lock()
+	policyErr := a.loadNetworkPolicyLocked()
+	forceOff := a.force4GOff
+	a.networkPolicyMu.Unlock()
+	if policyErr != nil {
+		log.Printf("cellular DHCP repair: load 4G network policy: %v", policyErr)
+		return
+	}
+	if forceOff {
+		return
+	}
 
 	services, err := discoverMacNetworkServices()
 	if err != nil {
@@ -2159,7 +2196,12 @@ func (a *app) ensureCellularDHCP() {
 		}
 		if service.Disabled {
 			log.Printf("cellular DHCP repair: enabling disabled DJI cellular service %s", service.Name)
-			if err := setMacNetworkServiceEnabled(service.Name, true); err != nil {
+			if err := a.whileCellularAllowed(func() error {
+				return setMacNetworkServiceEnabled(service.Name, true)
+			}); err != nil {
+				if errors.Is(err, errCellularPolicyDisabled) {
+					return
+				}
 				log.Printf("cellular DHCP repair: enable %s failed: %v", service.Name, err)
 				continue
 			}
@@ -2176,8 +2218,14 @@ func (a *app) ensureCellularDHCP() {
 			log.Printf("cellular DHCP repair: no DJI cellular network service and no unprovisioned USB interface")
 			return
 		}
-		var err error
-		target, err = createCellularNetworkService(device)
+		err := a.whileCellularAllowed(func() error {
+			var createErr error
+			target, createErr = createCellularNetworkService(device)
+			return createErr
+		})
+		if errors.Is(err, errCellularPolicyDisabled) {
+			return
+		}
 		if err != nil {
 			log.Printf("cellular DHCP repair: create network service on %s failed: %v", device, err)
 			return
@@ -2189,7 +2237,12 @@ func (a *app) ensureCellularDHCP() {
 	}
 	const attempts = 2
 	for attempt := 1; attempt <= attempts; attempt++ {
-		if err := renewMacNetworkServiceDHCP(target); err != nil {
+		if err := a.whileCellularAllowed(func() error {
+			return renewMacNetworkServiceDHCP(target)
+		}); err != nil {
+			if errors.Is(err, errCellularPolicyDisabled) {
+				return
+			}
 			log.Printf("cellular DHCP repair: renew DHCP for %s failed: %v", target, err)
 			return
 		}
@@ -2316,25 +2369,6 @@ func waitForMacIPv4Service(name string, timeout time.Duration) (macIPv4ServiceIn
 	}
 }
 
-func blockMacNetworkServiceRoute(name string, info macIPv4ServiceInfo) error {
-	// Keep the USB ECM interface and its local address alive, but point its
-	// router at itself. macOS therefore cannot use it as an internet fallback.
-	// Restoring DHCP later returns the real QDC507 gateway without disabling
-	// the network service, which avoids dropping the ECM carrier.
-	out, err := exec.Command(
-		"/usr/sbin/networksetup",
-		"-setmanual",
-		name,
-		info.Address,
-		info.Subnet,
-		info.Address,
-	).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("%s: %s", name, strings.TrimSpace(string(out)))
-	}
-	return nil
-}
-
 func (a *app) loadNetworkPolicyLocked() error {
 	if a.networkPolicyLoaded {
 		return nil
@@ -2394,52 +2428,42 @@ func (a *app) applyCellularPolicyLocked() error {
 	if err != nil {
 		return err
 	}
+	var serviceErrors []error
 	if a.force4GOff {
-		// Keep the ECM carrier online for SMS/calls, but remove its usable internet
-		// gateway. This is deliberately stronger than changing service priority:
-		// an automatic fallback may still select 4G, but it cannot send traffic
-		// through a route whose gateway is the interface itself.
-		var skipped []string
-		applied := 0
 		for _, service := range services {
 			if !isDJICellularService(service) || service.Disabled {
 				continue
 			}
-			info, err := readMacIPv4ServiceInfo(service.Name)
-			if err != nil {
-				skipped = append(skipped, err.Error())
-				continue
-			}
-			if err := blockMacNetworkServiceRoute(service.Name, info); err != nil {
-				skipped = append(skipped, err.Error())
+			if err := setMacNetworkServiceEnabled(service.Name, false); err != nil {
+				serviceErrors = append(serviceErrors, err)
 				continue
 			}
 			a.disabled4GServices = appendUnique(a.disabled4GServices, service.Name)
-			applied++
 		}
-		if applied == 0 {
-			if len(skipped) == 0 {
-				return errors.New("未找到可用的 4G 网络服务")
+	} else {
+		var pending []string
+		for _, name := range a.disabled4GServices {
+			for _, service := range services {
+				if service.Name != name || !isDJICellularService(service) {
+					continue
+				}
+				var restoreErr error
+				if service.Disabled {
+					restoreErr = setMacNetworkServiceEnabled(name, true)
+				} else {
+					// Older releases blocked the gateway with a static IPv4 address.
+					restoreErr = renewMacNetworkServiceDHCP(name)
+				}
+				if restoreErr != nil {
+					pending = append(pending, name)
+					serviceErrors = append(serviceErrors, restoreErr)
+				}
+				break
 			}
-			return errors.New(strings.Join(skipped, "; "))
 		}
-		return a.persistNetworkPolicyLocked()
+		a.disabled4GServices = pending
 	}
-	var restoreErrors []string
-	for _, name := range a.disabled4GServices {
-		if err := renewMacNetworkServiceDHCP(name); err != nil {
-			log.Printf("restore DHCP for 4G network service %q: %v", name, err)
-			restoreErrors = append(restoreErrors, err.Error())
-		}
-	}
-	if len(restoreErrors) > 0 {
-		if err := a.persistNetworkPolicyLocked(); err != nil {
-			restoreErrors = append(restoreErrors, err.Error())
-		}
-		return errors.New(strings.Join(restoreErrors, "; "))
-	}
-	a.disabled4GServices = nil
-	return a.persistNetworkPolicyLocked()
+	return errors.Join(append(serviceErrors, a.persistNetworkPolicyLocked())...)
 }
 
 func (a *app) cellularPolicyStatus() (cellularPolicyStatus, error) {
@@ -2450,7 +2474,7 @@ func (a *app) cellularPolicyStatus() (cellularPolicyStatus, error) {
 	}
 	return cellularPolicyStatus{
 		ForceOff: a.force4GOff,
-		Services: append([]string(nil), a.disabled4GServices...),
+		Services: append([]string{}, a.disabled4GServices...),
 	}, nil
 }
 
@@ -2476,18 +2500,18 @@ func (a *app) setCellularPolicy(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	previousForceOff := a.force4GOff
-	previousServices := append([]string(nil), a.disabled4GServices...)
+	wasOff := a.force4GOff
 	a.force4GOff = body.ForceOff
 	if err := a.applyCellularPolicyLocked(); err != nil {
-		a.force4GOff = previousForceOff
-		a.disabled4GServices = previousServices
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	if wasOff && !a.force4GOff {
+		go a.ensureCellularDHCP()
+	}
 	writeJSON(w, http.StatusOK, cellularPolicyStatus{
 		ForceOff: a.force4GOff,
-		Services: append([]string(nil), a.disabled4GServices...),
+		Services: append([]string{}, a.disabled4GServices...),
 	})
 }
 
@@ -2641,23 +2665,25 @@ func (a *app) setUSBProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	a.usbProfileMu.Lock()
 	defer a.usbProfileMu.Unlock()
-	// Keep standby protection on the module so iOS does not need a companion
-	// app running in the background. Install while the Mac-side ADB function is
-	// still available, before changing the persistent USB profile.
+	config, raw, err := a.readUSBProfile()
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	mobileMessage := "已保存 iPhone/iPad 模式；现在直接拔出并连接移动设备即可"
 	if mode == "mobile" {
-		if err := enableModuleNetworkWake(); err != nil {
-			writeError(w, http.StatusBadGateway, fmt.Sprintf("启用模块网络唤醒失败: %v", err))
+		if err := saveModuleMobileUSBProfile(); err != nil {
+			writeError(w, http.StatusBadGateway, fmt.Sprintf("保存模块 iPhone/iPad 模式标记失败: %v", err))
 			return
+		}
+		if err := enableModuleNetworkWake(); err != nil {
+			mobileMessage += "。模块未启用锁屏网络保活"
+			log.Printf("enable optional mobile network wake: %v", err)
 		}
 	} else if err := disableModuleNetworkWake(); err != nil {
 		// Never block restoration of Mac mode. The helper also self-idles as soon
 		// as USB Audio is present, even if ADB is temporarily unavailable here.
 		log.Printf("disable module network wake: %v", err)
-	}
-	config, raw, err := a.readUSBProfile()
-	if err != nil {
-		writeError(w, http.StatusBadGateway, err.Error())
-		return
 	}
 	wantUAC := mode == "mac"
 	if config.uacEnabled() == wantUAC {
@@ -2668,7 +2694,7 @@ func (a *app) setUSBProfile(w http.ResponseWriter, r *http.Request) {
 		}
 		message := "当前已是 Mac 完整模式"
 		if mode == "mobile" {
-			message = "当前已是 iPhone/iPad 模式；拔插到移动设备后生效"
+			message = mobileMessage
 		}
 		writeJSON(w, http.StatusOK, profileStatus(config, raw, false, message))
 		return
@@ -2690,7 +2716,7 @@ func (a *app) setUSBProfile(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, fmt.Sprintf("保存 iPhone/iPad 模式意图失败: %v", err))
 			return
 		}
-		writeJSON(w, http.StatusAccepted, profileStatus(updated, raw, true, "已保存 iPhone/iPad 模式；现在直接拔出并连接移动设备即可"))
+		writeJSON(w, http.StatusAccepted, profileStatus(updated, raw, true, mobileMessage))
 		return
 	}
 	a.usbProfileMobileArmed = false

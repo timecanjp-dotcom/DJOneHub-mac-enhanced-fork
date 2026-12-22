@@ -1,9 +1,42 @@
 package main
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
 )
+
+func TestShouldRestoreMacAudio(t *testing.T) {
+	adbErr := errors.New("ADB unavailable")
+	tests := []struct {
+		name               string
+		uac, local, marker bool
+		markerErr          error
+		want, checkMarker  bool
+	}{
+		{name: "module moved from another Mac", marker: true, want: true, checkMarker: true},
+		{name: "factory module has no marker", checkMarker: true},
+		{name: "same Mac with older local intent", local: true, want: true},
+		{name: "already in Mac mode", uac: true, local: true, marker: true},
+		{name: "unreadable marker", markerErr: adbErr, checkMarker: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			fields := make([]string, 9)
+			if test.uac {
+				fields[8] = "1"
+			}
+			checked := false
+			restore, err := shouldRestoreMacAudio(usbConfig{fields: fields}, test.local, func() (bool, error) {
+				checked = true
+				return test.marker, test.markerErr
+			})
+			if restore != test.want || checked != test.checkMarker || !errors.Is(err, test.markerErr) {
+				t.Fatalf("restore = %v, checked marker = %v, error = %v", restore, checked, err)
+			}
+		})
+	}
+}
 
 func TestParseUSBCompositionAndClassification(t *testing.T) {
 	factory, err := parseUSBComposition(`+QCFG: "usbcfg",0x2CA3,0x4006,1,1,1,1,1,0,0`)

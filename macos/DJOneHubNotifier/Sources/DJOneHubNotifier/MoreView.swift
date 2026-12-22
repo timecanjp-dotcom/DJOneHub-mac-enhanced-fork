@@ -10,6 +10,7 @@ struct MoreView: View {
     @State private var traffic: NetworkTrafficSnapshot?
     @State private var policy: CellularPolicyStatus?
     @State private var usbProfile: USBProfileStatus?
+    @State private var usbProfileRevision = 0
     @State private var esim: ESIMOverview?
     @State private var esimHealth: ESIMHealth?
     @State private var esimNotes: [String: ESIMNote] = [:]
@@ -25,6 +26,7 @@ struct MoreView: View {
     @State private var atCommand = "AT+CSQ"
     @State private var atResponse = ""
     @State private var atBusy = false
+    @State private var showAPNSettings = false
     @State private var message = ""
     @State private var busy = false
     @State private var showMobileProfileConfirm = false
@@ -155,9 +157,9 @@ struct MoreView: View {
                         .foregroundStyle(usbProfile?.mode == "mobile" ? Color.accentColor : .secondary)
                         .frame(width: 20)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(usbProfile?.mode == "mobile" ? "iPhone / iPad 模式" : "Mac 完整模式")
+                        Text(usbProfileTitle)
                             .font(.system(size: 13, weight: .medium))
-                        Text(usbProfile?.mode == "mobile" ? "已关闭 USB 音频；拔插到移动设备后仅提供上网与短信" : "上网、短信与通话音频均可用")
+                        Text(usbProfileDescription)
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -409,6 +411,22 @@ struct MoreView: View {
                 }
             }
 
+            Button {
+                showAPNSettings = true
+            } label: {
+                HStack {
+                    Label("APN 设置", systemImage: "antenna.radiowaves.left.and.right")
+                    Spacer()
+                    Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                }
+                .padding(14)
+            }
+            .buttonStyle(.plain)
+            .modifier(PhoneCard())
+            .sheet(isPresented: $showAPNSettings) {
+                APNSettingsSheet(api: calls.apiClient)
+            }
+
             MoreSectionTitle(L10n.t("AT 调试"))
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
@@ -443,11 +461,18 @@ struct MoreView: View {
         .task {
             await refreshAll()
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
-                // 轻量状态（4G 策略开关）自动刷新，与网页端/后台变更保持同步
-                if let p = try? await calls.apiClient.cellularPolicy() {
-                    policy = p
+                do { try await Task.sleep(nanoseconds: 5_000_000_000) }
+                catch { return }
+                guard !busy else { continue }
+                let revision = usbProfileRevision
+                async let nextPolicy = try? calls.apiClient.cellularPolicy()
+                async let nextUSBProfile = try? calls.apiClient.usbProfile()
+                if let nextPolicy = await nextPolicy, !Task.isCancelled, !busy {
+                    policy = nextPolicy
                 }
+                let profile = await nextUSBProfile
+                guard !Task.isCancelled, !busy, usbProfileRevision == revision else { continue }
+                usbProfile = profile
             }
         }
         .confirmationDialog("切换到 iPhone / iPad 模式？", isPresented: $showMobileProfileConfirm, titleVisibility: .visible) {
@@ -462,6 +487,18 @@ struct MoreView: View {
         } message: {
             Text("模块将恢复 USB 音频并重新连接。完成后可继续使用通话功能。")
         }
+    }
+
+    private var usbProfileTitle: String {
+        guard let usbProfile else { return "等待识别模块" }
+        return usbProfile.mode == "mobile" ? "iPhone / iPad 模式" : "Mac 完整模式"
+    }
+
+    private var usbProfileDescription: String {
+        guard let usbProfile else { return "连接或重启后会自动刷新" }
+        return usbProfile.mode == "mobile"
+            ? "已关闭 USB 音频；拔插到移动设备后仅提供上网与短信"
+            : "上网、短信与通话音频均可用"
     }
 
     private var cellularBinding: Binding<Bool> {
@@ -502,6 +539,7 @@ struct MoreView: View {
     }
 
     private func applyUSBProfile(_ mode: String) async {
+        usbProfileRevision += 1
         busy = true
         defer { busy = false }
         do {
