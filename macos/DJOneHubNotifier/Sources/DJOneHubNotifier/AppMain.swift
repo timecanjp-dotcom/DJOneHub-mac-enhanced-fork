@@ -13,7 +13,7 @@ enum DJOneHubNotifierMain {
         let app = NSApplication.shared
         let delegate = AppDelegate(arguments: CommandLine.arguments)
         app.delegate = delegate
-        app.setActivationPolicy(.regular)
+        app.setActivationPolicy(.accessory)
         app.run()
     }
 }
@@ -40,7 +40,7 @@ enum SelfTest {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let api: DJOneHubAPI
     private let panel: NotifierPanel
     private let gpsMapPanel = GPSMapPanel()
@@ -62,6 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var gpsSearchTimeoutTimer: Timer?
     private var gpsStatusItem: NSStatusItem?
     private var cellularStatusItem: NSStatusItem?
+    private var appStatusItem: NSStatusItem?
     private var gpsWasEnabled = false
     private var gpsSearchTimedOut = false
     private var gpsStartupFramesRemaining = 0
@@ -173,6 +174,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let demoCall = CommandLine.arguments.contains("--show-call")
         if !demoCall {
+            installAppStatusItem()
             callTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
                 Task { @MainActor in await self?.pollCalls() }
             }
@@ -256,6 +258,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         cancelGPSSearchTimeout()
         removeGPSStatusItem()
         removeCellularStatusItem()
+        if let appStatusItem {
+            NSStatusBar.system.removeStatusItem(appStatusItem)
+            self.appStatusItem = nil
+        }
     }
 
     private func pollCalls() async {
@@ -414,7 +420,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if cellularStatusItem == nil {
             cellularStatusItem = NSStatusBar.system.statusItem(withLength: 48)
             cellularStatusItem?.button?.target = self
-            cellularStatusItem?.button?.action = #selector(openDJOneHubFromCellularMenuBar)
+            cellularStatusItem?.button?.action = #selector(showMainWindowFromStatusItem)
         }
         cellularStatusItem?.button?.image = Self.cellularStatusImage(signalLevel: signalLevel)
         cellularStatusItem?.button?.toolTip = "DJOneHub 4G 正在接管网络；点击打开控制面板"
@@ -497,11 +503,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         showGPSStatusItem(signalLevel: nil, scanPhase: gpsAnimationFrame % 8)
     }
 
+    private func installAppStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if let button = item.button {
+            let icon = NSImage(systemSymbolName: "phone.circle", accessibilityDescription: "DJOneHub")
+            icon?.isTemplate = true
+            button.image = icon
+            button.setAccessibilityLabel("DJOneHub")
+            button.toolTip = "点击打开 DJOneHub；右键可退出"
+            button.target = self
+            button.action = #selector(handleAppStatusClick(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
+        appStatusItem = item
+    }
+
+    @objc private func handleAppStatusClick(_ button: NSStatusBarButton) {
+        let event = NSApplication.shared.currentEvent
+        guard event?.type == .rightMouseUp
+                  || (event?.type == .leftMouseUp && event?.modifierFlags.contains(.control) == true) else {
+            showMainWindow()
+            return
+        }
+        let menu = NSMenu()
+        let quit = menu.addItem(withTitle: "退出 DJOneHub", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+        quit.target = NSApplication.shared
+        let bottom = button.isFlipped ? button.bounds.maxY : button.bounds.minY
+        menu.popUp(positioning: nil, at: NSPoint(x: button.bounds.minX, y: bottom), in: button)
+    }
+
     @objc private func openDJOneHubFromMenuBar() {
         gpsMapPanel.toggle()
     }
 
-    @objc private func openDJOneHubFromCellularMenuBar() {
+    @objc private func showMainWindowFromStatusItem() {
         openDJOneHub()
     }
 
@@ -724,7 +759,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard sender === mainWindow else { return true }
+        sender.orderOut(nil)
+        DispatchQueue.main.async { [weak self] in
+            // Let AppKit finish the close event before changing the Dock policy.
+            guard self?.mainWindow?.isVisible == false else { return }
+            NSApplication.shared.setActivationPolicy(.accessory)
+        }
+        return false
+    }
+
     private func showMainWindow() {
+        NSApplication.shared.setActivationPolicy(.regular)
         if mainWindow == nil {
             let rootView = PhoneAppView()
                 .environmentObject(callCenter)
@@ -744,6 +791,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             window.isMovableByWindowBackground = true
             window.setContentSize(NSSize(width: 400, height: 700))
             window.center()
+            window.delegate = self
             window.isReleasedWhenClosed = false
             window.tabbingMode = .disallowed
             mainWindow = window
@@ -773,6 +821,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             keyEquivalent: ""
         )
         appMenu.addItem(.separator())
+        let close = appMenu.addItem(withTitle: "关闭窗口", action: #selector(closeMainWindow), keyEquivalent: "w")
+        close.target = self
         appMenu.addItem(
             withTitle: "隐藏 DJOneHub",
             action: #selector(NSApplication.hide(_:)),
@@ -796,6 +846,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         editItem.submenu = editMenu
 
         NSApp.mainMenu = mainMenu
+    }
+
+    @objc private func closeMainWindow() {
+        mainWindow?.performClose(nil)
     }
 
     private static func argumentValue(_ flag: String, in arguments: [String]) -> String? {
